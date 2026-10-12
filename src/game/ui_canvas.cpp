@@ -80,6 +80,103 @@ namespace wowvr
 
         // What the layout currently is, as far as we have set it.
         float g_appliedScale = 1.0f;
+
+        // Frames kept on screen (tooltips, dropdown lists, dragged windows: anything
+        // clampedToScreen) are kept inside the whole screen by the clamp at 0x00489440,
+        // which on the canvas lets them run out of the interface into the margins around
+        // it - where the lifebar strips are cut out, so a tooltip near the top lost its
+        // top. The clamp takes each frame's clamp insets (its virtual at +0x34, called at
+        // 0x00489486) and bounds the frame by [0 - inset*scale, size - inset*scale] in
+        // screen units; the insets it gets are widened here by the margin on each side,
+        // so the same clamp keeps the frame inside the interface instead:
+        //   00489483  52 8B CF FF D0 D9 47 5C   push edx; mov ecx,edi; call eax; fld [edi+5C]
+        // becomes
+        //   00489483  52 8B CF E8 xx xx xx xx   push edx; mov ecx,edi; call ClampInsetsThunk
+        // which makes the same call, widens the four values and does the fld.
+        // Insets as the clamp reads them (its locals): ebp-0x10 left, ebp-0x08 right,
+        // ebp-0x14 bottom, ebp-0x0C top. The screen in screen units is 0x00AC0CB4 wide
+        // and 0x00AC0CB8 high; the frame's scale is at +0x5C of its layout frame (edi).
+        const uintptr_t kClampSiteRva = 0x00489483u - kPublishedImageBase;
+        const uint8_t kClampExpected[8] = { 0x52u, 0x8Bu, 0xCFu, 0xFFu, 0xD0u, 0xD9u, 0x47u, 0x5Cu };
+        const uintptr_t kScreenWidthRva = 0x00AC0CB4u - kPublishedImageBase;
+        const uintptr_t kScreenHeightRva = 0x00AC0CB8u - kPublishedImageBase;
+        uintptr_t g_clampReturn = 0;
+
+        void __cdecl WidenClampInsets(const uint8_t* layoutFrame, uint8_t* clampFrameBase)
+        {
+            const float f = g_appliedScale;
+            if (!(f > 1.0f))
+            {
+                return;
+            }
+            __try
+            {
+                const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+                const float width = *reinterpret_cast<const float*>(base + kScreenWidthRva);
+                const float height = *reinterpret_cast<const float*>(base + kScreenHeightRva);
+                const float scale = *reinterpret_cast<const float*>(layoutFrame + 0x5C);
+                if (!(scale > 1.0e-4f) || !(width > 0.0f) || !(height > 0.0f))
+                {
+                    return;
+                }
+                // The interface is the middle 1/f of the screen (UiCanvas kApplyLua).
+                const float marginX = 0.5f * width * (1.0f - 1.0f / f) / scale;
+                const float marginY = 0.5f * height * (1.0f - 1.0f / f) / scale;
+                *reinterpret_cast<float*>(clampFrameBase - 0x10) -= marginX;   // left
+                *reinterpret_cast<float*>(clampFrameBase - 0x08) += marginX;   // right
+                *reinterpret_cast<float*>(clampFrameBase - 0x14) -= marginY;   // bottom
+                *reinterpret_cast<float*>(clampFrameBase - 0x0C) += marginY;   // top
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+            }
+        }
+
+        // Entered by a call in place of "call eax; fld [edi+5C]": the four insets'
+        // addresses are already pushed and ecx is the frame, so the return address is
+        // set aside and the original call made exactly as it was (it pops its own
+        // arguments). The UI runs on one thread, and the inset virtual lays nothing out.
+        __declspec(naked) void ClampInsetsThunk()
+        {
+            __asm
+            {
+                pop g_clampReturn
+                call eax
+                push ebp
+                push edi
+                call WidenClampInsets
+                add esp, 8
+                fld dword ptr [edi + 0x5C]
+                push g_clampReturn
+                ret
+            }
+        }
+
+        void PatchClamp()
+        {
+            uint8_t* site = reinterpret_cast<uint8_t*>(
+                reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + kClampSiteRva);
+            if (memcmp(site, kClampExpected, sizeof(kClampExpected)) != 0)
+            {
+                WOWVR_WARN("UI canvas: the screen clamp is not the code this was written "
+                           "against; tooltips may run off the interface into its margins.");
+                return;
+            }
+            uint8_t patched[8] = { 0x52u, 0x8Bu, 0xCFu, 0xE8u, 0, 0, 0, 0 };
+            const int32_t rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(&ClampInsetsThunk)
+                                                     - (reinterpret_cast<uintptr_t>(site) + 8));
+            memcpy(patched + 4, &rel, 4);
+            DWORD previous = 0;
+            if (!VirtualProtect(site, sizeof(patched), PAGE_EXECUTE_READWRITE, &previous))
+            {
+                WOWVR_WARN("UI canvas: the screen clamp could not be made writable.");
+                return;
+            }
+            memcpy(site, patched, sizeof(patched));
+            VirtualProtect(site, sizeof(patched), previous, &previous);
+            FlushInstructionCache(GetCurrentProcess(), site, sizeof(patched));
+            WOWVR_INFO("UI canvas: frames kept on screen are kept inside the interface.");
+        }
         unsigned g_framesUntilCheck = 0;
 
         // Idempotent: does nothing if the interface is already laid out for this factor.
@@ -127,6 +224,28 @@ namespace wowvr
             "    if c then hooksecurefunc(c,'SetPoint',WOWVR_FIXBAG) "
             "      c:HookScript('OnShow',WOWVR_FIXBAG) end end end "
             "WOWVR_FIXBAGS() "
+            // The maximised world map leaves UIParent (SetParent(nil), SetAllPoints() to
+            // the whole screen), and every time it is shown SetupFullscreenScale (a C
+            // function, 0x0054ED80) sets its scale for the whole screen - min(1, the
+            // screen's factor) - at which its fixed 1024x768 contents fill the screen's
+            // height. On the canvas that put its top and bottom, with the minimise and close
+            // buttons, out in the margins where the lifebar strips are cut away. While the
+            // canvas is in force the map is given UIParent's area and that scale over f, so
+            // its contents fill the interface as they would the screen; put back as the
+            // client had it otherwise. Hooked on SetupFullscreenScale (after every show)
+            // and on WorldMap_ToggleSizeUp; the small map's scale is reset going back into
+            // UIParent.
+            "if not WOWVR_FIXMAP and WorldMap_ToggleSizeUp and SetupFullscreenScale then "
+            "  WOWVR_FIXMAP=function() local m=WorldMapFrame "
+            "    if not m or m:GetParent() or WOWVR_MAPFIXING then return end "
+            "    WOWVR_MAPFIXING=1 SetupFullscreenScale(m) WOWVR_MAPFIXING=nil "
+            "    m:ClearAllPoints() "
+            "    if WOWVR_CANVAS_SCALE and WOWVR_CANVAS_F then "
+            "      m:SetScale(m:GetScale()/WOWVR_CANVAS_F) m:SetAllPoints(UIParent) "
+            "    else m:SetAllPoints() end end "
+            "  hooksecurefunc('SetupFullscreenScale',function(fr) if fr==WorldMapFrame then WOWVR_FIXMAP() end end) "
+            "  hooksecurefunc('WorldMap_ToggleSizeUp',WOWVR_FIXMAP) "
+            "  hooksecurefunc('WorldMap_ToggleSizeDown',function() WorldMapFrame:SetScale(1) end) end "
             "local f=%.4f "
             "local u=UIParent "
             "local s=u:GetScale() "
@@ -143,7 +262,8 @@ namespace wowvr
             "u:SetPoint('CENTER',WorldFrame,'CENTER') "
             "u:SetWidth(W/base) u:SetHeight(H/base) "
             "WOWVR_CANVAS_BASE=base WOWVR_CANVAS_F=f WOWVR_CANVAS_SCALE=u:GetScale() "
-            "if updateContainerFrameAnchors then updateContainerFrameAnchors() end";
+            "if updateContainerFrameAnchors then updateContainerFrameAnchors() end "
+            "if WOWVR_FIXMAP then WOWVR_FIXMAP() end";
 
         const char* const kRestoreLua =
             "if InCombatLockdown() or not WOWVR_CANVAS_SCALE then return end "
@@ -153,7 +273,8 @@ namespace wowvr
             "u:ClearAllPoints() "
             "u:SetPoint('TOPLEFT',WorldFrame,'TOPLEFT') "
             "u:SetPoint('BOTTOMRIGHT',WorldFrame,'BOTTOMRIGHT') "
-            "WOWVR_CANVAS_SCALE=nil WOWVR_CANVAS_F=nil";
+            "WOWVR_CANVAS_SCALE=nil WOWVR_CANVAS_F=nil "
+            "if WOWVR_FIXMAP then WOWVR_FIXMAP() end";
 
         uintptr_t ImageBase()
         {
@@ -220,6 +341,7 @@ namespace wowvr
             return false;
         }
         PatchScreenSize();
+        PatchClamp();
         g_activePlayer = reinterpret_cast<ActivePlayerFn>(const_cast<uint8_t*>(player));
         g_execute = reinterpret_cast<ExecuteFn>(const_cast<uint8_t*>(execute));
         g_installed = true;
@@ -266,7 +388,7 @@ namespace wowvr
 
         if (wanted > 1.0f)
         {
-            char code[4096];
+            char code[8192];
             sprintf_s(code, kApplyLua, wanted);
             if (Run(code))
             {

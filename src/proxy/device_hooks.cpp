@@ -5632,6 +5632,13 @@ namespace wowvr
                     {
                         WOWVR_INFO("lua: %s", Canvas().RunDebugScript(command + 4)
                                                   ? "ran" : "could not run (not in the world?)");
+                        // A snippet that sets WOWVR_OUT has it logged.
+                        char out[2048];
+                        if (ReadLuaGlobalString("WOWVR_OUT", out, sizeof(out)))
+                        {
+                            WOWVR_INFO("lua WOWVR_OUT: %s", out);
+                            Canvas().RunDebugScript("WOWVR_OUT=nil");
+                        }
                     }
                     else if (strncmp(command, "headsweep ", 10) == 0)
                     {

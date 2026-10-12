@@ -2,11 +2,16 @@
 
 #include "core/math3d.h"
 
+#include <cstddef>
+
 struct IDirect3DDevice9;
 struct IDirect3DTexture9;
 
 namespace wowvr
 {
+    // A Lua global's value as a string (numbers too), copied out; false if it is not set.
+    bool ReadLuaGlobalString(const char* name, char* out, size_t capacity);
+
     // Floating combat text in the world. The client's own (Blizzard_CombatText: "+350"
     // as a heal lands, "-120" as a hit does, "<Regrowth>" as a buff arrives) scrolls up
     // the middle of the interface, which in a headset is a sheet some way off and not

@@ -93,7 +93,7 @@ namespace wowvr
 
         // The queue's contents copied out (at most 'capacity' bytes), and true if there
         // was a string there. The stack is left as it was found.
-        bool ReadQueue(char* out, size_t capacity)
+        bool ReadGlobal(const char* name, char* out, size_t capacity)
         {
             __try
             {
@@ -102,8 +102,7 @@ namespace wowvr
                 {
                     return false;
                 }
-                reinterpret_cast<GetFieldFn>(ImageBase() + kGetFieldRva)(L, kLuaGlobalsIndex,
-                                                                          "WOWVR_FCT_OUT");
+                reinterpret_cast<GetFieldFn>(ImageBase() + kGetFieldRva)(L, kLuaGlobalsIndex, name);
                 size_t length = 0;
                 const char* text =
                     reinterpret_cast<ToLStringFn>(ImageBase() + kToLStringRva)(L, -1, &length);
@@ -336,7 +335,7 @@ namespace wowvr
         }
 
         static char queue[4096];
-        if (ReadQueue(queue, sizeof(queue)))
+        if (ReadGlobal("WOWVR_FCT_OUT", queue, sizeof(queue)))
         {
             Canvas().RunDebugScript("WOWVR_FCT_OUT=nil");
             Take(queue);
@@ -807,5 +806,10 @@ namespace wowvr
     {
         static FloatText instance;
         return instance;
+    }
+
+    bool ReadLuaGlobalString(const char* name, char* out, size_t capacity)
+    {
+        return capacity > 0 && LuaApiChecked() && ReadGlobal(name, out, capacity);
     }
 }
