@@ -4917,6 +4917,8 @@ namespace wowvr
                         Billboards().Install();
                     }
                     Billboards().Update(Cfg().billboardsFaceHead && Cfg().headTracking,
+                                        Cfg().modelBillboardsFaceHead,
+                                        Cfg().billboardsStayUpright,
                                         Projection().GameViewToHead());
                     Pointer().Update(Cfg().panelWorldPointing && g_uiPanel.IsReady()
                                          && g_panelCompositedLastFrame,
@@ -4955,7 +4957,7 @@ namespace wowvr
                 DrawRange().SetScale(1.0f);
                 Canvas().Update(1.0f);
                 FloatTexts().Update(false, 0.0f);
-                Billboards().Update(false, Mat4Identity());
+                Billboards().Update(false, false, false, Mat4Identity());
             }
 
             // One line per frame while armed. Reading across a row: 'head' and 'wrote'

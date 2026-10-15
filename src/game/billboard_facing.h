@@ -16,7 +16,12 @@ namespace wowvr
     // the shared scale-and-finish code at 0x008301FC (from 0x00830071 and 0x0083009D);
     // those two jumps are redirected through a detour that turns the three rows by
     // the inverse of the head correction first, which puts the sprite flat in the
-    // head's view plane instead. Cylindrical billboards (0x10/0x20/0x40) are left
+    // head's view plane instead - only with 'modelsFaceHead'. Without it they keep facing
+    // the game camera, like the cylindrical billboards beside them, so a sprite built
+    // from both kinds stays in one piece and nothing moves when only the head turns;
+    // the sun, moons and world text still face the head either way. With 'stayUpright' the sprite is also turned about
+    // the line of sight so its top keeps pointing at the game world's sky when the
+    // head rolls; only its facing follows the head. Cylindrical billboards (0x10/0x20/0x40) are left
     // alone - they keep an axis upright, which turning them would break.
     //
     // Only for scenes drawn into the world: the scene animator (0x00821A20) is entered
@@ -29,7 +34,8 @@ namespace wowvr
         bool Install();
 
         // Refreshed once a frame. 'gameViewToHead' is ProjectionPatch::GameViewToHead.
-        void Update(bool active, const Mat4& gameViewToHead);
+        void Update(bool active, bool modelsFaceHead, bool stayUpright,
+                    const Mat4& gameViewToHead);
 
         void LogStatus() const;
     };

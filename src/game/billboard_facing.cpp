@@ -56,6 +56,19 @@ namespace wowvr
         const uintptr_t kWorldTextTranslateCallRva = 0x007E7A66u - kPublishedImageBase;
         const uintptr_t kTranslateInPlaceRva = 0x004C1B30u - kPublishedImageBase;
 
+        // The Gx device ([0x00C5DF88]): its view stack is at +0x1B00, 64 bytes a matrix,
+        // indexed by the dword at +0x1AF8. The scene animator copies the current one into
+        // the scene before it animates any bone, so at its entry this is the view the
+        // billboards are built in.
+        const uintptr_t kGxDeviceRva = 0x00C5DF88u - kPublishedImageBase;
+        const uintptr_t kGxViewIndexOffset = 0x1AF8u;
+        const uintptr_t kGxViewStackOffset = 0x1B00u;
+
+        // Below this (squared) length, the world's up seen on the head's screen is too
+        // short to say which way it points - the head is looking almost straight up or
+        // down - and the roll is left as it is.
+        const float kUprightMinimumSquared = 1.0e-4f;
+
         // Read by the naked detours, which cannot reach a this-pointer.
         uintptr_t g_worldCallers[5] = {};
         volatile LONG g_sceneInWorld = 0;
@@ -74,6 +87,15 @@ namespace wowvr
         float g_rotation[2][3][3] = { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } },
                                       { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
         volatile LONG g_rotationIndex = 0;
+        volatile LONG g_stayUpright = 0;
+        volatile LONG g_modelsFaceHead = 0;
+        uintptr_t g_gxDevice = 0;
+
+        // What the spherical billboards of the scene being animated are turned by:
+        // HC^T, with the head's roll taken back out when g_stayUpright is set. Written
+        // at the scene's entry, read by its bones, both on the thread that animates it.
+        float g_sceneRotation[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+        unsigned long long g_uprightScenes = 0;
 
         uintptr_t ImageBase()
         {
@@ -86,7 +108,7 @@ namespace wowvr
         // own view: row * HC^T * HC = row.
         void __stdcall RotateBillboardRows(float* matrix)
         {
-            const float (*m)[3] = g_rotation[g_rotationIndex & 1];
+            const float (*m)[3] = g_sceneRotation;
             for (int row = 0; row < 3; ++row)
             {
                 float* r = matrix + row * 4;
@@ -101,6 +123,60 @@ namespace wowvr
 
         typedef void(__stdcall* RotateRowsFn)(float*);
         RotateRowsFn g_rotateRows = RotateBillboardRows;
+
+        // Builds g_sceneRotation for a world scene about to be animated.
+        //
+        // HC alone leaves a billboard square to the head in every way, roll included, so
+        // tipping the head sideways tipped every sprite with it. Instead the sprite is
+        // first turned about the head's line of sight (Rz, in the head's view frame) so
+        // its top points along the game world's up as the head sees it, then turned
+        // back by HC^T as before: stored row = row * Rz * HC^T. The rows still face the
+        // head straight on; only the turn about the line of sight changes.
+        //
+        // World up (0,0,1) in the game camera's view is row 2 of the row-vector view
+        // matrix; carried into the head's frame it is that row * HC. The billboard's top
+        // (view +y) goes to (ux, uy) and its right (view +x) to (uy, -ux), so
+        // Rz = [[uy,-ux,0],[ux,uy,0],[0,0,1]]. RotateBillboardRows applies m as
+        // new[j] = sum_k row[k] * m[j][k], so m = (Rz * HC^T)^T = HC * Rz^T.
+        void __stdcall PrepareSceneRotation()
+        {
+            const float (*hc)[3] = g_rotation[g_rotationIndex & 1];
+            float rz[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+            const uint8_t* gx = (g_stayUpright != 0 && g_gxDevice != 0)
+                ? *reinterpret_cast<const uint8_t* const*>(g_gxDevice) : nullptr;
+            if (gx != nullptr)
+            {
+                const uint32_t index = *reinterpret_cast<const uint32_t*>(gx + kGxViewIndexOffset);
+                const float* view = reinterpret_cast<const float*>(
+                    gx + kGxViewStackOffset + 64u * index);
+                const float up[3] = { view[8], view[9], view[10] };
+                const float ux = up[0] * hc[0][0] + up[1] * hc[1][0] + up[2] * hc[2][0];
+                const float uy = up[0] * hc[0][1] + up[1] * hc[1][1] + up[2] * hc[2][1];
+                const float lengthSquared = ux * ux + uy * uy;
+                if (lengthSquared > kUprightMinimumSquared)
+                {
+                    const float inverse = 1.0f / sqrtf(lengthSquared);
+                    const float x = ux * inverse;
+                    const float y = uy * inverse;
+                    rz[0][0] = y;
+                    rz[0][1] = -x;
+                    rz[1][0] = x;
+                    rz[1][1] = y;
+                    ++g_uprightScenes;
+                }
+            }
+            for (int j = 0; j < 3; ++j)
+            {
+                for (int k = 0; k < 3; ++k)
+                {
+                    g_sceneRotation[j][k] = hc[j][0] * rz[k][0] + hc[j][1] * rz[k][1]
+                                            + hc[j][2] * rz[k][2];
+                }
+            }
+        }
+
+        typedef void(__stdcall* PrepareSceneFn)();
+        PrepareSceneFn g_prepareScene = PrepareSceneRotation;
 
         // forward := normalize(body - camera). Left alone if the two coincide.
         void __stdcall FaceCelestialAtCamera(float* forward, const float* body,
@@ -197,6 +273,16 @@ namespace wowvr
                 jmp  done
             inWorld:
                 mov  g_sceneInWorld, 1
+                cmp  g_active, 0
+                je   done
+                cmp  g_modelsFaceHead, 0
+                je   done
+                pushad
+                pushfd
+                mov  eax, g_prepareScene
+                call eax
+                popfd
+                popad
             done:
                 pop  eax
                 jmp  dword ptr [g_sceneTrampoline]
@@ -210,6 +296,8 @@ namespace wowvr
             __asm
             {
                 cmp  g_active, 0
+                je   skip
+                cmp  g_modelsFaceHead, 0
                 je   skip
                 cmp  g_sceneInWorld, 0
                 je   skip
@@ -303,6 +391,7 @@ namespace wowvr
             g_worldCallers[i] = base + kWorldCallerReturnRvas[i];
         }
         g_joinAddress = join;
+        g_gxDevice = base + kGxDeviceRva;
         g_basisFunction = base + kCelestialBasisRva;
         g_translateInPlace = base + kTranslateInPlaceRva;
 
@@ -382,7 +471,8 @@ namespace wowvr
         return true;
     }
 
-    void BillboardFacing::Update(bool active, const Mat4& gameViewToHead)
+    void BillboardFacing::Update(bool active, bool modelsFaceHead, bool stayUpright,
+                                 const Mat4& gameViewToHead)
     {
         // new row = row * HC^T, i.e. new[j] = sum_k row[k] * HC[j][k]: store HC as is
         // and index it [j][k] in RotateBillboardRows.
@@ -395,16 +485,20 @@ namespace wowvr
             }
         }
         InterlockedExchange(&g_rotationIndex, next);
+        InterlockedExchange(&g_stayUpright, stayUpright ? 1 : 0);
+        InterlockedExchange(&g_modelsFaceHead, modelsFaceHead ? 1 : 0);
         InterlockedExchange(&g_active, (active && g_installed) ? 1 : 0);
     }
 
     void BillboardFacing::LogStatus() const
     {
-        WOWVR_INFO("Billboard facing: %s; %llu sun/moon quads turned to the viewer since the "
-                   "last report.", g_installed ? (g_active ? "active" : "installed, idle")
-                                               : (g_failed ? "not installed" : "pending"),
-                   g_celestialFacings);
+        WOWVR_INFO("Billboard facing: %s; %llu sun/moon quads turned to the viewer and %llu "
+                   "scenes' billboards kept upright since the last report.",
+                   g_installed ? (g_active ? "active" : "installed, idle")
+                               : (g_failed ? "not installed" : "pending"),
+                   g_celestialFacings, g_uprightScenes);
         g_celestialFacings = 0;
+        g_uprightScenes = 0;
     }
 
     BillboardFacing& Billboards()

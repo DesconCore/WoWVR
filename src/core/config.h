@@ -147,6 +147,16 @@ namespace wowvr
         // game camera, so they stop being seen edge-on and swinging as the character
         // turns. Interface model frames (portraits) are left facing the panel.
         bool billboardsFaceHead = true;
+
+        // With BillboardsFaceHead: keep those sprites' tops pointing at the sky when the
+        // head rolls, instead of tipping sideways with it. They still face the head.
+        bool billboardsStayUpright = true;
+
+        // With BillboardsFaceHead: whether spherical M2 billboards (sprites, glows) face the
+        // head too. Off, they face the game camera - where it is and how it is turned - so
+        // looking around with the head alone leaves them exactly as they were, and they stay
+        // in step with the cylindrical billboards, which always face the game camera.
+        bool modelBillboardsFaceHead = false;
         float cullFovScale = 1.6f;
 
         // Multiplies the field of view the client CULLS against, inside the camera object.
