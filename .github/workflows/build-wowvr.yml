@@ -1,0 +1,170 @@
+name: Build WoWVR
+
+# Manual build: Actions -> Build WoWVR -> Run workflow.
+#   Empty tag  -> test build, downloadable artifact only, no tag, no Release.
+#   Tag vX.Y.Z -> same build, then creates that tag and a public Release
+#                 with the ZIP attached.
+# Pushing a v* tag also builds and releases that tag.
+# Normal pushes to main do not run this workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (empty = test build, no Release), e.g. v1.0.0"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build WoWVR (Win32)
+    runs-on: windows-2022
+
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      package: ${{ steps.package.outputs.package }}
+
+    steps:
+      - name: Resolve and validate tag
+        id: tag
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}".Trim()
+          if ("${{ github.ref_type }}" -eq "tag") { $tag = "${{ github.ref_name }}" }
+          if ($tag -and $tag -notmatch '^v\d+\.\d+\.\d+$') {
+            Write-Error "Invalid tag '$tag'. Use only the version, e.g. v1.0.0 (no name, no spaces)."
+            exit 1
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          if ($tag) { Write-Host "Release build for tag $tag" }
+          else { Write-Host "Test build (artifact only, no Release)" }
+
+      - name: Check out WoWVR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Fail early if the tag already exists
+        if: steps.tag.outputs.tag != '' && github.ref_type != 'tag'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.tag.outputs.tag }}"
+          $existing = git tag --list $tag
+          if ($existing) {
+            Write-Error "Tag $tag already exists. Use the next version, e.g. v1.0.1."
+            exit 1
+          }
+
+      - name: "Fetch OpenVR SDK (sparse: headers + win32 binaries)"
+        shell: pwsh
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/ValveSoftware/openvr.git third_party/openvr
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C third_party/openvr sparse-checkout set headers lib/win32 bin/win32
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "third_party/openvr/headers/openvr.h")) {
+            Write-Error "OpenVR headers missing after sparse checkout."
+            exit 1
+          }
+          if (-not (Test-Path "third_party/openvr/bin/win32/openvr_api.dll")) {
+            Write-Error "openvr_api.dll (win32) missing after sparse checkout."
+            exit 1
+          }
+
+      - name: Configure (Visual Studio 2022, Win32)
+        shell: pwsh
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A Win32
+
+      - name: Build d3d9.dll (Release)
+        shell: pwsh
+        run: cmake --build build --config Release --target wowvr_d3d9 --parallel
+
+      - name: Verify build output
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "build/Release/d3d9.dll")) {
+            Write-Error "build/Release/d3d9.dll was not produced."
+            exit 1
+          }
+          # The WoW 3.3.5a client is 32-bit; the proxy DLL must be x86 (machine 0x014c).
+          $bytes = [System.IO.File]::ReadAllBytes("build/Release/d3d9.dll")
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3c)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          if ($machine -ne 0x014c) {
+            Write-Error ("d3d9.dll is not x86 (machine 0x{0:x4}); expected 0x014c." -f $machine)
+            exit 1
+          }
+          Write-Host "d3d9.dll OK (x86, $($bytes.Length) bytes)"
+
+      - name: Package ZIP
+        id: package
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.tag.outputs.tag }}"
+          if ($tag) {
+            $name = "WoWVR-$tag"
+          } else {
+            $date = Get-Date -Format "yyyyMMdd"
+            $sha = "${{ github.sha }}".Substring(0, 7)
+            $name = "WoWVR-$date-$sha"
+          }
+          New-Item -ItemType Directory -Force "package/WoWVR" | Out-Null
+          Copy-Item "build/Release/d3d9.dll" "package/WoWVR/"
+          Copy-Item "third_party/openvr/bin/win32/openvr_api.dll" "package/WoWVR/"
+          Copy-Item "README.md" "package/WoWVR/"
+          Copy-Item "LICENSE" "package/WoWVR/"
+          # WoWVR.ini is not shipped: the DLL creates it next to itself on first run.
+          Compress-Archive -Path "package/WoWVR" -DestinationPath "$name.zip"
+          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256.txt"
+          "package=$name" >> $env:GITHUB_OUTPUT
+          Write-Host "Packaged $name.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WoWVR-package
+          path: |
+            ${{ steps.package.outputs.package }}.zip
+            ${{ steps.package.outputs.package }}.zip.sha256.txt
+          retention-days: 30
+          if-no-files-found: error
+
+  release:
+    name: Publish Release
+    needs: build
+    if: needs.build.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: WoWVR-package
+
+      - name: Create tag and Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ needs.build.outputs.tag }}"
+          package="${{ needs.build.outputs.package }}"
+          gh release create "$tag" \
+            "$package.zip" "$package.zip.sha256.txt" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "WoWVR $tag" \
+            --notes "WoWVR $tag — SteamVR proxy d3d9.dll for the WoW 3.3.5a (12340) client, built by GitHub Actions (Visual Studio 2022, Win32).
+
+          Install: extract the ZIP and copy d3d9.dll and openvr_api.dll into a copy of your 3.3.5a client folder, next to Wow.exe. WoWVR.ini is created next to the DLL on first run. To remove WoWVR, delete d3d9.dll from the client folder.
+
+          Requires a SteamVR headset (aimed at the Valve Index). Without a headset the game runs flat on the monitor."
